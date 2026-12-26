@@ -1,7 +1,13 @@
 name: proof
 
 # Fork only, never part of a pull request.
-# Step 1: what examples/refresh-certificates.sh makes on a runner.
+#
+# Shows when the first certificate of examples/sample.pem stops working for
+# the test custom_ca_store, and that the files made by
+# examples/refresh-certificates.sh keep working.
+#
+# The examples are compiled with the real clock. Then the runner's clock is
+# moved with `sudo date -s` and put back inside the same step (proof/cell.sh).
 
 on:
   push:
@@ -12,54 +18,198 @@ permissions:
 
 env:
   PRESENT_REF: 19a80c6c7ba14145513a99f15f7fc9cfcb90b79e
-  SCRIPT_REF: 4760910f920e0d9d6cdc5c08c1405c03d9586f2b
+  # The script as run in run 51998087780 of this workflow (commit 4760910f, the
+  # fix commit before the generated files were added to it).
+  SCRIPT_BLOB: f28affe8a4b29612054fdc4c6d4a96da7a4209da
+  FIXED_REF: dcb1a7d7e5a96a5e41c2597ff53ea7707f50af1f
+  # What the script made in run 51998087780 of this workflow.
+  GENERATED_PEM_SHA256: f27674d097c10c338eb562b0d93680d5d324625b7fa19ac873cac8547d49add3
+  GENERATED_RSA_SHA256: 5127ec39c0030ab82d376cf22442bc157d31cb4806c50e1fb5814cc7e3e723d5
 
 jobs:
-  generate:
-    name: run examples/refresh-certificates.sh
+  files:
+    name: the fix commit holds what the script made
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.SCRIPT_REF }}
+          ref: ${{ env.FIXED_REF }}
           fetch-depth: 2
           persist-credentials: false
-      - name: The script differs from the present one in one line
+      - name: The commit
         run: |
           test "$(git rev-parse HEAD~1)" = "$PRESENT_REF"
-          git diff --stat HEAD~1 HEAD
-          git diff HEAD~1 HEAD
-      - name: Run it
-        working-directory: examples
+          git log -1 --format='%H%n%an <%ae>%n%cn <%ce>%n%n%s%n%n%b'
+          git show --stat --format= HEAD
+          git diff HEAD~1 HEAD -- examples/refresh-certificates.sh
+      - name: The script is the one that was run
         run: |
-          . /etc/os-release && echo "$PRETTY_NAME"
-          openssl version
-          date -u
-          sh -n refresh-certificates.sh
-          ./refresh-certificates.sh
-          git status --short
-      - name: The result
+          # git blob ids of the script and of openssl.cnf in the commit the
+          # generating run checked out (its log shows "index db98af7..f28affe")
+          test "$(git rev-parse HEAD:examples/refresh-certificates.sh)" = "$SCRIPT_BLOB"
+          test "$(git rev-parse HEAD:examples/openssl.cnf)" = "$(git rev-parse HEAD~1:examples/openssl.cnf)"
+          echo "same script as in the generating run, openssl.cnf unchanged"
+      - name: The committed files are the generated ones, byte for byte
         working-directory: examples
         run: |
           sha256sum sample.pem sample.rsa
-          wc -c sample.pem sample.rsa
-          head -1 sample.rsa
-          grep -c 'BEGIN CERTIFICATE' sample.pem
-          mkdir "$RUNNER_TEMP/split"
-          awk -v d="$RUNNER_TEMP/split" '/BEGIN CERT/{n++} {print > (d "/cert" n ".pem")}' sample.pem
-          for n in 1 2 3; do
-            echo "== certificate $n of sample.pem"
-            openssl x509 -in "$RUNNER_TEMP/split/cert$n.pem" -noout -text -certopt no_sigdump,no_pubkey
-            openssl x509 -in "$RUNNER_TEMP/split/cert$n.pem" -noout -fingerprint -sha256
-          done
-          openssl verify -CAfile "$RUNNER_TEMP/split/cert3.pem" -untrusted "$RUNNER_TEMP/split/cert2.pem" "$RUNNER_TEMP/split/cert1.pem"
-          a=$(openssl x509 -in "$RUNNER_TEMP/split/cert1.pem" -noout -pubkey | sha256sum)
-          b=$(openssl pkey -in sample.rsa -pubout | sha256sum)
-          test "$a" = "$b" && echo "sample.rsa is the key of the first certificate"
-      - uses: actions/upload-artifact@v4
+          echo "$GENERATED_PEM_SHA256  sample.pem" | sha256sum -c -
+          echo "$GENERATED_RSA_SHA256  sample.rsa" | sha256sum -c -
+      - name: Nothing else changed
+        run: |
+          git diff --name-status HEAD~1 HEAD
+          test "$(git diff --name-only HEAD~1 HEAD | wc -l)" = 3
+      - name: The script still runs from the fix commit
+        working-directory: examples
+        run: |
+          openssl version
+          sh -n refresh-certificates.sh
+          ./refresh-certificates.sh > /dev/null 2>&1
+          git status --short
+          openssl x509 -in sample.pem -noout -subject -dates
+          shellcheck refresh-certificates.sh > "$RUNNER_TEMP/sc-fixed.txt" 2>&1 || true
+          git show HEAD~1:examples/refresh-certificates.sh > "$RUNNER_TEMP/old.sh"
+          shellcheck "$RUNNER_TEMP/old.sh" > "$RUNNER_TEMP/sc-present.txt" 2>&1 || true
+          echo "shellcheck findings, present script: $(grep -c '^In ' "$RUNNER_TEMP/sc-present.txt"), script of the fix: $(grep -c '^In ' "$RUNNER_TEMP/sc-fixed.txt")"
+
+  test:
+    name: custom_ca_store, run ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+    env:
+      RUST_BACKTRACE: 1
+      # Cargo must not clean its download cache while the clock is moved.
+      CARGO_GC_AUTO_FREQUENCY: never
+    steps:
+      - uses: actions/checkout@v7
         with:
-          name: generated
-          path: |
-            examples/sample.pem
-            examples/sample.rsa
+          path: proof
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PRESENT_REF }}
+          path: present
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.FIXED_REF }}
+          path: fixed
+          persist-credentials: false
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: The two trees differ only in the script and the two files it writes
+        run: |
+          diff -rq present fixed -x .git || true
+          . /etc/os-release && echo "$PRETTY_NAME"
+          openssl version
+          curl --version | head -1
+          timedatectl status | head -8 || true
+          systemctl is-active chrony systemd-timesyncd || true
+      - name: Build both trees (real clock)
+        run: |
+          rustc --version
+          cargo --version
+          date -u
+          for t in present fixed; do
+            (cd "$t" && cargo test --locked --no-run)
+          done
+          cat > "$RUNNER_TEMP/now.rs" <<'EOF'
+          use std::time::{SystemTime, UNIX_EPOCH};
+          fn main() {
+              println!("{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+          }
+          EOF
+          rustc -O -o "$RUNNER_TEMP/now" "$RUNNER_TEMP/now.rs"
+          "$RUNNER_TEMP/now"
+          mkdir -p "$RUNNER_TEMP/out"
+      - name: "Real clock: the tests server and custom_ca_store in both trees"
+        run: |
+          for t in present fixed; do
+            (cd "$t" && cargo test --locked --test tests -- server custom_ca_store) 2>&1 | tee "$RUNNER_TEMP/out/$t-two-tests.log"
+          done
+
+      - name: "present, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present today now pass
+      - name: "present, 2027-12-24 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2027-12-24 "2027-12-24 12:00:00" pass
+      - name: "present, 2027-12-25 14:28 UTC, three minutes before the end (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2027-12-25T1428 "2027-12-25 14:28:00" pass
+      - name: "present, 2027-12-25 14:32 UTC, one minute after the end (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2027-12-25T1432 "2027-12-25 14:32:00" fail
+      - name: "present, 2027-12-26 12:00 UTC (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2027-12-26 "2027-12-26 12:00:00" fail
+      - name: "present, 2036-01-01 12:00 UTC (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2036-01-01 "2036-01-01 12:00:00" fail
+      - name: "present, 2037-01-01 12:00 UTC (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh present 2037-01-01 "2037-01-01 12:00:00" fail
+
+      - name: "fixed, today (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed today now pass
+      - name: "fixed, 2027-12-24 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2027-12-24 "2027-12-24 12:00:00" pass
+      - name: "fixed, 2027-12-25 14:28 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2027-12-25T1428 "2027-12-25 14:28:00" pass
+      - name: "fixed, 2027-12-25 14:32 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2027-12-25T1432 "2027-12-25 14:32:00" pass
+      - name: "fixed, 2027-12-26 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2027-12-26 "2027-12-26 12:00:00" pass
+      - name: "fixed, 2036-01-01 12:00 UTC (expected: pass)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2036-01-01 "2036-01-01 12:00:00" pass
+      - name: "fixed, 2037-01-01 12:00 UTC, after the end of the new files (expected: fail)"
+        if: ${{ !cancelled() }}
+        run: proof/proof/cell.sh fixed 2037-01-01 "2037-01-01 12:00:00" fail
+
+      - name: Results against what is expected
+        if: ${{ !cancelled() }}
+        run: |
+          date -u
+          proof/proof/check.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: test-run${{ matrix.run }}
+          path: ${{ runner.temp }}/out/
+
+  lint:
+    name: format and clippy as build.yml (${{ matrix.tree }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [present, fixed]
+    steps:
+      - name: Which commit
+        run: |
+          if [ "${{ matrix.tree }}" = present ]; then echo "REF=$PRESENT_REF" >> "$GITHUB_ENV"; else echo "REF=$FIXED_REF" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: Install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-features -- --deny warnings
