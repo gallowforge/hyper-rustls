@@ -1,0 +1,65 @@
+name: proof
+
+# Fork only, never part of a pull request.
+# Step 1: what examples/refresh-certificates.sh makes on a runner.
+
+on:
+  push:
+    branches: [proof-example-cert-expiry]
+
+permissions:
+  contents: read
+
+env:
+  PRESENT_REF: 19a80c6c7ba14145513a99f15f7fc9cfcb90b79e
+  SCRIPT_REF: 4760910f920e0d9d6cdc5c08c1405c03d9586f2b
+
+jobs:
+  generate:
+    name: run examples/refresh-certificates.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SCRIPT_REF }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: The script differs from the present one in one line
+        run: |
+          test "$(git rev-parse HEAD~1)" = "$PRESENT_REF"
+          git diff --stat HEAD~1 HEAD
+          git diff HEAD~1 HEAD
+      - name: Run it
+        working-directory: examples
+        run: |
+          . /etc/os-release && echo "$PRETTY_NAME"
+          openssl version
+          date -u
+          sh -n refresh-certificates.sh
+          ./refresh-certificates.sh
+          git status --short
+      - name: The result
+        working-directory: examples
+        run: |
+          sha256sum sample.pem sample.rsa
+          wc -c sample.pem sample.rsa
+          head -1 sample.rsa
+          grep -c 'BEGIN CERTIFICATE' sample.pem
+          mkdir "$RUNNER_TEMP/split"
+          awk -v d="$RUNNER_TEMP/split" '/BEGIN CERT/{n++} {print > (d "/cert" n ".pem")}' sample.pem
+          for n in 1 2 3; do
+            echo "== certificate $n of sample.pem"
+            openssl x509 -in "$RUNNER_TEMP/split/cert$n.pem" -noout -text -certopt no_sigdump,no_pubkey
+            openssl x509 -in "$RUNNER_TEMP/split/cert$n.pem" -noout -fingerprint -sha256
+          done
+          openssl verify -x509_strict -CAfile "$RUNNER_TEMP/split/cert3.pem" -untrusted "$RUNNER_TEMP/split/cert2.pem" "$RUNNER_TEMP/split/cert1.pem"
+          a=$(openssl x509 -in "$RUNNER_TEMP/split/cert1.pem" -noout -pubkey | sha256sum)
+          b=$(openssl pkey -in sample.rsa -pubout | sha256sum)
+          test "$a" = "$b" && echo "sample.rsa is the key of the first certificate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: generated
+          path: |
+            examples/sample.pem
+            examples/sample.rsa
