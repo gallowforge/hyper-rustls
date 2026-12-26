@@ -48,7 +48,7 @@ openssl x509 -req \
             -CA inter.cert \
             -CAkey inter.key \
             -sha256 \
-            -days 2000 \
+            -days 3650 \
             -set_serial 456 \
             -extensions v3_end -extfile openssl.cnf
 
